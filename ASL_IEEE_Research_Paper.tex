@@ -1,0 +1,241 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{url}
+
+\definecolor{codegray}{RGB}{245,245,245}
+\definecolor{codeborder}{RGB}{210,210,210}
+
+\lstdefinestyle{pythoncode}{
+    language=Python,
+    basicstyle=\ttfamily\scriptsize,
+    backgroundcolor=\color{codegray},
+    frame=single,
+    rulecolor=\color{codeborder},
+    breaklines=true,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    captionpos=b
+}
+
+\begin{document}
+
+\title{Real-Time AI Sign Language Interpreter Using MediaPipe Hand Landmarks and Ensemble Machine Learning}
+
+\author{
+\IEEEauthorblockN{Edina Bajrić (220302116)}
+\IEEEauthorblockA{
+Computer Science and Engineering\\
+International University of Sarajevo (FENS)\\
+220302116@student.ius.edu.ba}
+\and
+\IEEEauthorblockN{Harun Huskić (200302122)}
+\IEEEauthorblockA{
+Computer Science and Engineering\\
+International University of Sarajevo (FENS)\\
+200302122@student.ius.edu.ba}
+\thanks{CS404 Artificial Intelligence, Prof. Dr. Ali Abd Almisreb, Group 2.}
+}
+
+\maketitle
+
+\begin{abstract}
+This paper presents a real-time artificial intelligence system for recognizing static American Sign Language (ASL) alphabet gestures from a webcam stream. The project combines MediaPipe Hands for hand-pose estimation, landmark normalization for geometric robustness, and supervised machine learning models for sign classification. Images from the Kaggle ASL Alphabet dataset are converted into 63-dimensional feature vectors representing 21 hand landmarks, then used to train a dense neural network and two classical baselines. The final neural model achieved 99.06\% test accuracy and 99.74\% top-3 accuracy on a stratified test split, while Random Forest and support vector machine baselines reached 98.77\% and 98.17\%, respectively. For live use, the system adds confidence filtering, ambiguity rejection, stabilization-buffer voting, a word buffer, and optional text-to-speech output. The results show that landmark-based AI can provide accurate and efficient fingerspelling recognition, while also exposing practical limitations such as lighting sensitivity, camera framing, and confusion between visually similar ASL hand shapes.
+\end{abstract}
+
+\begin{IEEEkeywords}
+American Sign Language, computer vision, MediaPipe Hands, neural networks, Random Forest, real-time inference, assistive technology
+\end{IEEEkeywords}
+
+\section{Introduction and Literature Review}
+Sign language recognition is an important accessibility problem because it attempts to reduce communication barriers between sign-language users and people who do not know signed languages. American Sign Language contains a rich grammar and many dynamic signs, but the manual alphabet is a practical first target for educational tools and real-time fingerspelling interfaces. The project described in this paper focuses on static ASL alphabet recognition, including the letters A--Z and command gestures such as SPACE and DELETE.
+
+Early real-time ASL recognition systems used camera-based tracking and hidden Markov models for continuous word recognition. Starner, Weaver, and Pentland reported real-time sentence-level recognition using desk and wearable cameras, showing that vision-based sign interpretation was possible even before modern deep learning pipelines \cite{starner_asl}. More recent systems benefit from stronger hand-pose estimation. MediaPipe Hands provides an on-device hand tracking pipeline with a palm detector and a hand landmark model, producing a compact skeleton representation from RGB camera frames \cite{zhang_mediapipe}. This project uses that representation so that the classifier learns hand geometry rather than raw image pixels.
+
+The implemented system is also an AI course project, so it compares a neural network with classical supervised learning baselines. TensorFlow/Keras is used for the dense neural network \cite{abadi_tensorflow}, while scikit-learn supports the Random Forest and support vector machine baselines \cite{pedregosa_sklearn}. Support vector networks are a classical max-margin learning method with strong generalization properties \cite{cortes_svm}; Random Forests offer a complementary tree-ensemble baseline. The final live application combines the trained neural network with a Random Forest probability blend when the ensemble artifact is available.
+
+\section{Dataset Acquisition and Exploratory Analysis}
+The project uses the Kaggle ASL Alphabet dataset by Akash Nagaraj \cite{nagaraj_asl}. The source dataset contains 87,000 training images sized 200 by 200 pixels, separated into 29 class folders: 26 alphabet letters plus SPACE, DELETE, and NOTHING. The original image dataset is suitable for convolutional image classification, but this project intentionally transforms images into hand-landmark features. This reduces the dimensionality of each sample and makes the model smaller and easier to run in real time.
+
+During landmark extraction, MediaPipe does not return hand landmarks for most NOTHING images because they are intentionally no-hand examples. As a result, only two NOTHING images produced detectable landmarks, so the training pipeline excluded NOTHING from the trainable classifier classes. In the live application, no-hand frames are handled separately and displayed as ``No hand detected.'' This distinction is important because it keeps the classifier focused on visible hand signs while still supporting a practical no-hand state at inference time.
+
+\begin{table}[htbp]
+\caption{Dataset and Feature Summary}
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Item} & \textbf{Value} \\
+\midrule
+Source images & 87,000 \\
+Source classes & 29 \\
+Saved landmark rows & 66,272 \\
+Trainable classes & 28 \\
+Landmarks per hand & 21 \\
+Features per sample & 63 \\
+Split & 70/15/15 stratified \\
+Random state & 42 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Data Preprocessing and Landmark Normalization}
+The preprocessing pipeline scans sorted class folders, canonicalizes folder names into model labels, loads each image with OpenCV, and sends the image to MediaPipe Hands in static-image mode. Every detected hand is converted into 21 landmarks with x, y, and z coordinates. These 63 values are then normalized relative to the wrist and divided by an estimated palm scale. This helps reduce the effect of hand location and distance from the camera.
+
+Listing \ref{lst:landmarks} shows the core feature extraction path from the project. A BGR OpenCV frame is converted to RGB, processed by MediaPipe, and returned as a normalized 63-value feature vector. If no hand is detected, the function returns \texttt{None}; the dataset script skips that image, while the live app displays a no-hand status.
+
+\begin{lstlisting}[style=pythoncode,caption={Landmark extraction and normalization from the project utilities.},label={lst:landmarks}]
+def extract_landmarks(image, hands_model):
+    """Extract normalized hand landmarks from a BGR image."""
+    cv2 = _require_cv2()
+    if image is None:
+        return None
+
+    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    results = hands_model.process(rgb_image)
+    if not results.multi_hand_landmarks:
+        return None
+
+    return normalize_landmarks(results.multi_hand_landmarks[0])
+
+def normalize_landmarks(landmarks: Any):
+    landmark_list = _as_landmark_list(landmarks)
+    points = np.asarray([[p.x, p.y, p.z] for p in landmark_list],
+                        dtype=np.float32)
+    return scale_normalize_points(points).reshape(-1).astype(np.float32)
+\end{lstlisting}
+
+\section{Baseline Methodology and Model Implementation}
+The training script loads \texttt{landmarks.csv}, removes rare classes that cannot support stratified splitting, encodes labels with \texttt{LabelEncoder}, and fits a \texttt{StandardScaler} on the training split only. The same scaled split is used for all compared models so that accuracy differences reflect model behavior rather than data leakage or inconsistent preprocessing.
+
+The main neural network is a compact dense classifier with batch normalization and dropout. It accepts the 63 normalized landmark features as input and outputs a softmax distribution over the trainable ASL classes. Listing \ref{lst:model} shows the implemented Keras architecture. The network is intentionally small enough for responsive CPU inference, but expressive enough to model nonlinear differences between similar hand shapes.
+
+\begin{lstlisting}[style=pythoncode,caption={Dense neural network architecture used for ASL classification.},label={lst:model}]
+def build_model(num_classes: int) -> Sequential:
+    model = Sequential(
+        [
+            Input(shape=(63,)),
+            Dense(256, activation="relu"),
+            BatchNormalization(),
+            Dropout(0.4),
+            Dense(128, activation="relu"),
+            BatchNormalization(),
+            Dropout(0.3),
+            Dense(64, activation="relu"),
+            Dropout(0.2),
+            Dense(num_classes, activation="softmax"),
+        ]
+    )
+\end{lstlisting}
+
+\begin{table}[htbp]
+\caption{Model Architecture}
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Layer} & \textbf{Units} & \textbf{Purpose} \\
+\midrule
+Input & 63 & Normalized landmarks \\
+Dense + ReLU & 256 & Feature learning \\
+BatchNorm + Dropout & -- & Regularization \\
+Dense + ReLU & 128 & Feature learning \\
+BatchNorm + Dropout & -- & Regularization \\
+Dense + ReLU & 64 & Compact embedding \\
+Softmax & 28 & Class probabilities \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two baselines were trained on the same scaled split: a Random Forest classifier with 200 trees and a LinearSVC model. These baselines make the project more than a single neural-network demonstration. They provide evidence that the landmark representation itself is strong, while the neural network still gives the best final accuracy.
+
+\section{Advanced AI Model Optimization and Real-Time Inference}
+Offline accuracy is not enough for a real-time interpreter. A model can achieve high test accuracy and still feel unstable if it types a character every time the top prediction briefly changes. Therefore, the live application adds several inference controls: a confidence threshold, a top-1/top-2 ambiguity margin, a stabilization buffer, a cooldown after registration, and manual controls for pause, clear, backspace, and speech.
+
+When the Random Forest artifact is available, the live app can run in ensemble mode. In that mode, neural-network probabilities and Random Forest probabilities are blended before ranking the top predictions. The user interface displays the top three AI predictions, confidence bars, uncertainty, agreement between models, and stabilization progress. This makes the system more transparent during demonstrations because the user can see when the model is confident, uncertain, or waiting for a stable sign.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{paper_inference_pipeline.png}
+\caption{Real-time inference flow from webcam input to stabilized word and speech output.}
+\label{fig:pipeline}
+\end{figure}
+
+Listing \ref{lst:stabilization} shows the live registration logic. A sign is appended to the phrase only when the confidence and margin pass their thresholds and the voting buffer confirms the same prediction repeatedly. This reduces rapid duplicate letters and prevents low-confidence frames from being treated as final text.
+
+\begin{lstlisting}[style=pythoncode,caption={Realtime confidence filtering and stabilization-buffer voting.},label={lst:stabilization}]
+top_prediction, confidence = predictions[0]
+second_confidence = predictions[1][1] if len(predictions) > 1 else 0.0
+margin = confidence - second_confidence
+
+if confidence >= confidence_threshold and margin >= margin_threshold:
+    prediction_buffer.append(top_prediction)
+    stable_prediction = stabilization_buffer_decision(
+        prediction_buffer, threshold=buffer_threshold
+    )
+    status = f"analyzing {top_prediction}"
+
+    if stable_prediction and stable_prediction == top_prediction:
+        phrase = apply_registered_prediction(stable_prediction, phrase)
+        last_registered = stable_prediction
+        prediction_buffer.clear()
+        cooldown = max(0, args.cooldown)
+\end{lstlisting}
+
+\section{Evaluation and Comparative Analysis}
+The final model was evaluated on a stratified test split reconstructed with the same random seed used during training. The neural network achieved 99.06\% top-1 test accuracy and 99.74\% top-3 accuracy. The Random Forest and SVM baselines also performed strongly, reaching 98.77\% and 98.17\% test accuracy. These results suggest that the MediaPipe landmark representation captures most of the class-discriminative information needed for static ASL fingerspelling.
+
+\begin{table}[htbp]
+\caption{Comparative Model Accuracy}
+\centering
+\begin{tabular}{lc}
+\toprule
+\textbf{Model} & \textbf{Test Accuracy} \\
+\midrule
+Neural network & 99.06\% \\
+Neural network top-3 & 99.74\% \\
+Random Forest baseline & 98.77\% \\
+Linear SVM baseline & 98.17\% \\
+Saved RF ensemble holdout & 98.85\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{training_curves.png}
+\caption{Training and validation curves saved by the training script.}
+\label{fig:curves}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{confusion_matrix.png}
+\caption{Confusion matrix for the trained neural-network classifier.}
+\label{fig:confusion}
+\end{figure}
+
+The largest remaining errors occurred between visually similar signs. The top off-diagonal confusions were N predicted as M 14 times, M predicted as N 10 times, R predicted as U 3 times, F predicted as SPACE 2 times, and G predicted as H 2 times. These errors match expected ASL fingerspelling challenges because several letters differ by small finger-position changes. In live use, ambiguity rejection and voting help avoid registering some of these uncertain cases, although they can also make the interface feel stricter.
+
+\section{Conclusion and Discussion}
+The project demonstrates that a real-time AI sign-language interpreter can be built with a practical combination of hand-pose estimation, supervised machine learning, and interface-level stabilization. The final neural classifier reached high offline accuracy, while the Random Forest and SVM baselines confirmed that the normalized landmark representation is effective. The live application adds the extra behavior needed for a usable demo: top-3 probability display, confidence filtering, stabilization-buffer voting, word editing, and text-to-speech output.
+
+The system is still limited to static ASL alphabet gestures and does not understand full ASL grammar, two-handed signs, facial expressions, or dynamic motion-based signs. Camera angle, lighting, hand distance, and background clutter can also affect MediaPipe landmark quality. Future work could add temporal models for dynamic signs, collect webcam-specific validation data, support two-hand gestures, and add a language model for correcting fingerspelled words. Even with these limitations, the project is a strong AI-course demonstration because it includes data preparation, feature engineering, neural classification, baseline comparison, ensemble inference, and real-time human-computer interaction.
+
+\begin{thebibliography}{00}
+\bibitem{nagaraj_asl} A. Nagaraj, ``ASL Alphabet,'' Kaggle, 2018. [Online]. Available: \url{https://www.kaggle.com/datasets/grassknoted/asl-alphabet}
+\bibitem{zhang_mediapipe} F. Zhang, V. Bazarevsky, A. Vakunov, A. Tkachenka, G. Sung, C.-L. Chang, and M. Grundmann, ``MediaPipe Hands: On-device real-time hand tracking,'' arXiv:2006.10214, 2020.
+\bibitem{abadi_tensorflow} M. Abadi et al., ``TensorFlow: Large-scale machine learning on heterogeneous distributed systems,'' Google Research, 2015.
+\bibitem{pedregosa_sklearn} F. Pedregosa et al., ``Scikit-learn: Machine learning in Python,'' \emph{Journal of Machine Learning Research}, vol. 12, no. 85, pp. 2825--2830, 2011.
+\bibitem{cortes_svm} C. Cortes and V. Vapnik, ``Support-vector networks,'' \emph{Machine Learning}, vol. 20, pp. 273--297, 1995.
+\bibitem{starner_asl} T. Starner, J. Weaver, and A. Pentland, ``Real-time American Sign Language recognition using desk and wearable computer based video,'' MIT Media Laboratory Technical Report 466, 1998.
+\end{thebibliography}
+
+\end{document}
